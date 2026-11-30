@@ -63,6 +63,7 @@
           <option value="balanced">Equilibrado · perfil histórico</option>
           <option value="typical-sum">Soma típica · faixa histórica</option>
           <option value="overdue">Atrasadas · maior tempo sem sair</option>
+          <option value="frequency-delay">Frequência + atraso · perfil do período</option>
         </select>
       </label>
       <p id="statsRangePresetNote" class="game-set-note">Equilibrado aplica filtros de soma, pares, borda/centro e faixas verticais conforme o perfil histórico. Soma típica filtra apenas pela faixa histórica de soma. Jogos com mais de 15 dezenas têm as faixas ajustadas proporcionalmente.</p>
@@ -710,7 +711,7 @@
   function savedPreset() {
     try {
       const preset = localStorage.getItem(PRESET_STORAGE_KEY);
-      return ['balanced', 'typical-sum', 'overdue'].includes(preset) ? preset : 'random';
+      return ['balanced', 'typical-sum', 'overdue', 'frequency-delay'].includes(preset) ? preset : 'random';
     } catch { return 'random'; }
   }
 
@@ -722,9 +723,11 @@
       ? 'Soma típica aceita jogos cuja soma fique entre os percentis 5–95% das somas observadas no intervalo selecionado. Para jogos com mais de 15 dezenas, a faixa é ajustada proporcionalmente.'
       : preset === 'balanced'
         ? 'Equilibrado aplica filtros dos percentis 5–95% observados no intervalo para soma, pares, borda/centro e faixas verticais. Para jogos com mais de 15 dezenas, as faixas são ajustadas proporcionalmente.'
-        : preset === 'overdue'
-          ? 'Atrasadas dá maior peso às dezenas há mais concursos sem sair no intervalo selecionado (peso = 1 + atraso). Isso não prevê resultados nem aumenta a probabilidade de acerto.'
-          : 'Aleatório não aplica filtros estatísticos. O intervalo será usado quando você selecionar um preset estatístico.';
+        : preset === 'frequency-delay'
+          ? 'Frequência + atraso combina a frequência de cada dezena e o tempo desde a última ocorrência no intervalo selecionado. Peso = 1 + (frequência normalizada + atraso normalizado) / 2. As estatísticas descrevem o passado, não preveem resultados nem aumentam a probabilidade de acerto.'
+          : preset === 'overdue'
+            ? 'Atrasadas dá maior peso às dezenas há mais concursos sem sair no intervalo selecionado (peso = 1 + atraso). Isso não prevê resultados nem aumenta a probabilidade de acerto.'
+            : 'Aleatório não aplica filtros estatísticos. O intervalo será usado quando você selecionar um preset estatístico.';
     if (note.textContent !== text) note.textContent = text;
   }
 
@@ -949,6 +952,47 @@
     return chosen.sort((a, b) => a - b);
   }
 
+  function frequencyDelayProfile(draws) {
+    const frequencyCount = new Array(rules.universe + 1).fill(0);
+    for (const draw of draws) {
+      for (const rawNumber of draw.dezenas) frequencyCount[Number(rawNumber)]++;
+    }
+    const delayByNumber = delaysInInterval(draws);
+    const frequencies = frequencyCount.slice(1);
+    const delays = delayByNumber.slice(1);
+    const minFrequency = Math.min(...frequencies);
+    const maxFrequency = Math.max(...frequencies);
+    const minDelay = Math.min(...delays);
+    const maxDelay = Math.max(...delays);
+    const normalize = (value, min, max) => max === min ? 0.5 : (value - min) / (max - min);
+    const weightByNumber = new Array(rules.universe + 1).fill(0);
+    for (let number = 1; number <= rules.universe; number++) {
+      const normalizedFrequency = normalize(frequencyCount[number], minFrequency, maxFrequency);
+      const normalizedDelay = normalize(delayByNumber[number], minDelay, maxDelay);
+      weightByNumber[number] = 1 + (normalizedFrequency + normalizedDelay) / 2;
+    }
+    return { frequencyCount, delayByNumber, weightByNumber };
+  }
+
+  function weightedGameByWeights(size, weightByNumber) {
+    const pool = Array.from({ length: rules.universe }, (_, index) => index + 1);
+    const chosen = [];
+    while (chosen.length < size && pool.length) {
+      const totalWeight = pool.reduce((total, number) => total + weightByNumber[number], 0);
+      let ticket = Math.random() * totalWeight;
+      let selectedIndex = pool.length - 1;
+      for (let index = 0; index < pool.length; index++) {
+        ticket -= weightByNumber[pool[index]];
+        if (ticket < 0) {
+          selectedIndex = index;
+          break;
+        }
+      }
+      chosen.push(pool.splice(selectedIndex, 1)[0]);
+    }
+    return chosen.sort((a, b) => a - b);
+  }
+
   function generateOverdueSet() {
     const quantity = Number(document.querySelector('#gameSetCount')?.value);
     const size = Number(document.querySelector('#gameSetSize')?.value);
@@ -1012,6 +1056,73 @@
     toast(generated.length === quantity
       ? `${generated.length} jogos Atrasadas de ${size} dezenas foram salvos individualmente.`
       : `${generated.length} de ${quantity} jogos Atrasadas foram salvos; o limite de tentativas foi atingido sem completar o conjunto.`);
+  }
+
+  function generateFrequencyDelaySet() {
+    const quantity = Number(document.querySelector('#gameSetCount')?.value);
+    const size = Number(document.querySelector('#gameSetSize')?.value);
+    if (!Number.isInteger(quantity) || quantity < 1 || quantity > 100) {
+      toast('Informe uma quantidade inteira de jogos entre 1 e 100.');
+      return;
+    }
+    if (!Number.isInteger(size) || size < rules.minPicks || size > rules.maxPicks) {
+      toast(`Escolha de ${rules.minPicks} a ${rules.maxPicks} dezenas por jogo.`);
+      return;
+    }
+    const draws = selectedIntervalDraws();
+    if (!draws.length) {
+      toast('Não há concursos válidos carregados neste intervalo para calcular frequência e atraso.');
+      return;
+    }
+    const profile = frequencyDelayProfile(draws);
+    const sumFilter = resolveSumFilter(draws, size);
+    if (!sumFilter.valid) { toast(sumFilter.error); return; }
+    const parityFilter = resolveParityFilter(draws, size);
+    if (!parityFilter.valid) { toast(parityFilter.error); return; }
+    const borderCenterFilter = resolveBorderCenterFilter(draws, size);
+    if (!borderCenterFilter.valid) { toast(borderCenterFilter.error); return; }
+    const verticalFilter = resolveVerticalFilter(draws, size);
+    if (!verticalFilter.valid) { toast(verticalFilter.error); return; }
+    const used = new Set(data.games.filter(game => Array.isArray(game.dezenas) && game.dezenas.length === size)
+      .map(game => game.dezenas.map(Number).sort((a, b) => a - b).join('-')));
+    const generated = [];
+    const batchName = `Conjunto frequência + atraso · ${new Date().toLocaleString('pt-BR')}`;
+    const maxAttempts = Math.max(2000, Math.min(100000, quantity * 2000));
+    let attempts = 0;
+    while (generated.length < quantity && attempts < maxAttempts) {
+      attempts++;
+      const dezenas = weightedGameByWeights(size, profile.weightByNumber);
+      const key = dezenas.join('-');
+      const total = dezenas.reduce((sum, number) => sum + number, 0);
+      if (used.has(key) || !sumFilterMatches(total, sumFilter) || !parityFilterMatches(dezenas, parityFilter)
+        || !borderCenterFilterMatches(dezenas, borderCenterFilter) || !verticalFilterMatches(dezenas, verticalFilter)) continue;
+      used.add(key);
+      const averageFrequency = dezenas.reduce((total, number) => total + profile.frequencyCount[number] / draws.length, 0) / size * 100;
+      const averageDelay = dezenas.reduce((total, number) => total + profile.delayByNumber[number], 0) / size;
+      generated.push({
+        id: crypto.randomUUID?.() || `${Date.now()}-${generated.length}-${Math.random()}`,
+        nome: `${batchName} · ${size} dezenas · jogo ${String(generated.length + 1).padStart(2, '0')}`,
+        observacao: appendVerticalFilterAnnotation(appendBorderCenterFilterAnnotation(appendParityFilterAnnotation(appendSumFilterAnnotation(`Preset Frequência + atraso · frequência média: ${averageFrequency.toFixed(1)}% dos concursos · atraso médio: ${averageDelay.toFixed(1)} concursos · peso = 1 + (frequência normalizada + atraso normalizado) / 2 · concursos #${draws[0].numero}–#${draws.at(-1).numero} (${draws.length} registros). Isso descreve o histórico e não prevê resultados nem aumenta a probabilidade de acerto.`, sumFilter), parityFilter, size), borderCenterFilter, size), verticalFilter),
+        dezenas,
+        updatedAt: new Date().toISOString()
+      });
+    }
+    if (!generated.length) {
+      toast('Não foi possível gerar combinações inéditas que atendam aos filtros neste intervalo. Amplie o período ou ajuste os filtros.');
+      return;
+    }
+    const previous = data.games;
+    data.games = [...data.games, ...generated];
+    try { saveLocal(); }
+    catch {
+      data.games = previous;
+      toast('Não foi possível salvar os jogos neste dispositivo. Libere espaço no navegador e tente novamente.');
+      return;
+    }
+    render();
+    toast(generated.length === quantity
+      ? `${generated.length} jogos Frequência + atraso de ${size} dezenas foram salvos individualmente.`
+      : `${generated.length} de ${quantity} jogos Frequência + atraso foram salvos; o limite de tentativas foi atingido sem completar o conjunto.`);
   }
 
   function generateRandomWithSumFilter() {
@@ -1082,12 +1193,13 @@
     const verticalMode = verticalFilterSettings().mode;
     if (!button) return;
     if (preset === 'random' && filterMode === 'off' && parityMode === 'off' && borderCenterMode === 'off' && verticalMode === 'off') return;
-    if (!['random', 'balanced', 'typical-sum', 'overdue'].includes(preset)) return;
+    if (!['random', 'balanced', 'typical-sum', 'overdue', 'frequency-delay'].includes(preset)) return;
     event.preventDefault();
     event.stopImmediatePropagation();
     if (preset === 'balanced') generateBalancedSet();
     else if (preset === 'typical-sum') generateTypicalSumSet();
     else if (preset === 'overdue') generateOverdueSet();
+    else if (preset === 'frequency-delay') generateFrequencyDelaySet();
     else generateRandomWithSumFilter();
   }
 
