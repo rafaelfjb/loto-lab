@@ -7,6 +7,7 @@
   let parityFilterState = null;
   let borderCenterFilterState = null;
   let verticalFilterState = null;
+  let blockRunFilterState = null;
 
   function availableDraws() {
     const select = document.querySelector('#games #drawSelect');
@@ -136,6 +137,17 @@
         <div id="statsVerticalManualFields" style="display:none;grid-column:1/-1;gap:8px"></div>
       </div>
       <p id="statsVerticalFilterSummary" class="game-set-note" aria-live="polite">Defina a quantidade permitida em cada coluna vertical. Este filtro descreve o histórico e não aumenta a probabilidade de acerto.</p>
+      <div class="game-set-controls" style="grid-template-columns:repeat(2,minmax(0,1fr));margin-top:10px">
+        <label class="filter-label" style="grid-column:1/-1">Filtro de blocos consecutivos máximos
+          <select id="statsBlockRunFilterMode" class="field" aria-label="Modo do filtro de blocos consecutivos máximos">
+            <option value="off">Desativado</option>
+            <option value="typical">Faixa típica do período · percentis 5–95%</option>
+            <option value="manual">Faixas manuais por tamanho do bloco</option>
+          </select>
+        </label>
+        <div id="statsBlockRunManualFields" style="display:none;grid-column:1/-1;gap:6px"></div>
+      </div>
+      <p id="statsBlockRunFilterSummary" class="game-set-note" aria-live="polite">Filtre cada jogo pelo número de blocos máximos: isolados, duplas, ternos, quadras, quinas e blocos maiores. Um bloco não é desmembrado.</p>
       <p id="statsRangeSummary" class="game-set-note" aria-live="polite"></p>`;
     randomCard.insertAdjacentElement('beforebegin', card);
     return card;
@@ -168,6 +180,7 @@
       refreshParityFilter();
       refreshBorderCenterFilter();
       refreshVerticalFilter();
+      refreshBlockRunFilter();
       refreshLatestDrawBase();
       return;
     }
@@ -198,6 +211,7 @@
     refreshParityFilter();
     refreshBorderCenterFilter();
     refreshVerticalFilter();
+    refreshBlockRunFilter();
     refreshLatestDrawBase();
   }
 
@@ -714,6 +728,182 @@
     refreshVerticalFilter();
   }
 
+  const BLOCK_RUN_FILTER_STORAGE_KEY = 'lotolab.stats-block-runs-filter.v1';
+  const BLOCK_RUN_FILTER_LABELS = {
+    1: 'Isolados', 2: 'Duplas', 3: 'Ternos', 4: 'Quadras', 5: 'Quinas',
+    6: 'Blocos de 6', 7: 'Blocos de 7', 8: 'Blocos de 8', 9: 'Blocos de 9',
+    10: 'Blocos de 10', 11: 'Blocos de 11', 12: 'Blocos de 12', 13: 'Blocos de 13',
+    14: 'Blocos de 14', 15: 'Blocos de 15'
+  };
+
+  function maxBlockRunCount(size, length) {
+    const selected = Math.floor(size / length);
+    const remainder = size % length;
+    const gapsAvailable = rules.universe - size;
+    return Math.max(0, Math.min(selected, gapsAvailable + (remainder === 0 ? 1 : 0)));
+  }
+
+  function savedBlockRunFilter() {
+    try {
+      const value = JSON.parse(localStorage.getItem(BLOCK_RUN_FILTER_STORAGE_KEY) || 'null');
+      const mode = ['typical', 'manual'].includes(value?.mode) ? value.mode : 'off';
+      const bounds = Array.from({ length: rules.maxPicks }, (_, index) => ({
+        min: Number.isInteger(value?.bounds?.[index]?.min) ? value.bounds[index].min : null,
+        max: Number.isInteger(value?.bounds?.[index]?.max) ? value.bounds[index].max : null
+      }));
+      return { mode, bounds };
+    } catch {
+      return { mode: 'off', bounds: Array.from({ length: rules.maxPicks }, () => ({ min: null, max: null })) };
+    }
+  }
+
+  function blockRunFilterSettings() {
+    if (!blockRunFilterState) blockRunFilterState = savedBlockRunFilter();
+    return blockRunFilterState;
+  }
+
+  function blockRunTypicalBounds(draws, size) {
+    const scale = size / rules.drawCount;
+    return Array.from({ length: size }, (_, index) => {
+      const length = index + 1;
+      const counts = draws.map(draw => blockRunTotals(draw.dezenas)[length]);
+      return {
+        min: profileBounds(counts, scale, 0, maxBlockRunCount(size, length)).min,
+        max: profileBounds(counts, scale, 0, maxBlockRunCount(size, length)).max
+      };
+    });
+  }
+
+  function renderBlockRunManualFields(size, bounds) {
+    return Array.from({ length: size }, (_, index) => {
+      const length = index + 1;
+      const maximum = maxBlockRunCount(size, length);
+      const saved = bounds[index] || {};
+      const minimum = Math.max(0, Math.min(maximum, saved.min ?? 0));
+      const maxValue = Math.max(minimum, Math.min(maximum, saved.max ?? maximum));
+      const label = BLOCK_RUN_FILTER_LABELS[length] || `Blocos de ${length}`;
+      return `<div style="display:grid;grid-template-columns:minmax(90px,1fr) repeat(2,minmax(64px,.7fr));gap:7px;align-items:end;padding:5px 0;border-bottom:1px solid var(--line)">
+        <strong style="font-size:10px;color:var(--ink)">${label}</strong>
+        <label class="filter-label" style="flex:initial">Mín.
+          <input id="statsBlockRunMin${length}" class="field" type="number" min="0" max="${maximum}" step="1" value="${minimum}" aria-label="Quantidade mínima de ${label.toLowerCase()}">
+        </label>
+        <label class="filter-label" style="flex:initial">Máx.
+          <input id="statsBlockRunMax${length}" class="field" type="number" min="0" max="${maximum}" step="1" value="${maxValue}" aria-label="Quantidade máxima de ${label.toLowerCase()}">
+        </label>
+      </div>`;
+    }).join('');
+  }
+
+  function refreshBlockRunFilter() {
+    const modeInput = document.querySelector('#statsBlockRunFilterMode');
+    const fields = document.querySelector('#statsBlockRunManualFields');
+    const summary = document.querySelector('#statsBlockRunFilterSummary');
+    if (!modeInput || !fields || !summary) return;
+    const settings = blockRunFilterSettings();
+    const size = Number(document.querySelector('#gameSetSize')?.value) || rules.drawCount;
+    modeInput.value = settings.mode;
+    fields.style.display = settings.mode === 'manual' ? 'grid' : 'none';
+    fields.style.gridTemplateColumns = '1fr';
+    const fieldsKey = JSON.stringify({ size, bounds: settings.bounds });
+    if (settings.mode === 'manual' && fields.dataset.renderKey !== fieldsKey) {
+      fields.innerHTML = renderBlockRunManualFields(size, settings.bounds);
+      fields.dataset.renderKey = fieldsKey;
+    }
+    let text;
+    if (settings.mode === 'manual') {
+      const restricted = Array.from({ length: size }, (_, index) => {
+        const length = index + 1;
+        const min = document.querySelector(`#statsBlockRunMin${length}`)?.value ?? 0;
+        const max = document.querySelector(`#statsBlockRunMax${length}`)?.value ?? maxBlockRunCount(size, length);
+        return Number(min) > 0 || Number(max) < maxBlockRunCount(size, length)
+          ? `${BLOCK_RUN_FILTER_LABELS[length] || `blocos de ${length}`}: ${min}–${max}` : null;
+      }).filter(Boolean);
+      text = restricted.length ? `Limites manuais ativos: ${restricted.join(' · ')}.` : 'Filtro manual sem restrições: mantenha ao menos um limite diferente dos valores máximos para filtrar os jogos.';
+    } else if (settings.mode === 'typical') {
+      const draws = selectedIntervalDraws();
+      if (!draws.length) {
+        text = 'Selecione um intervalo com concursos carregados para calcular as faixas típicas de blocos consecutivos.';
+      } else {
+        const bounds = blockRunTypicalBounds(draws, size);
+        const range = `concursos #${draws[0].numero}–#${draws.at(-1).numero}`;
+        const keyLengths = [1, 2, 3, 4, 5].filter(length => length <= size);
+        const summaryParts = keyLengths.map(length => `${BLOCK_RUN_FILTER_LABELS[length]} ${bounds[length - 1].min}–${bounds[length - 1].max}`);
+        text = `Faixas típicas aplicadas (${range}; percentis 5–95%): ${summaryParts.join(' · ')}${size > 5 ? ' · inclui tamanhos maiores' : ''}.`;
+      }
+    } else {
+      text = 'Filtro de blocos consecutivos máximos desativado.';
+    }
+    if (summary.textContent !== text) summary.textContent = text;
+  }
+
+  function resolveBlockRunFilter(draws, size) {
+    const mode = blockRunFilterSettings().mode;
+    if (mode === 'off') return { valid: true, mode, bounds: null };
+    let bounds;
+    if (mode === 'manual') {
+      bounds = Array.from({ length: size }, (_, index) => {
+        const length = index + 1;
+        const minInput = document.querySelector(`#statsBlockRunMin${length}`);
+        const maxInput = document.querySelector(`#statsBlockRunMax${length}`);
+        const min = minInput ? (minInput.value === '' ? NaN : Number(minInput.value)) : blockRunFilterSettings().bounds[index]?.min ?? 0;
+        const max = maxInput ? (maxInput.value === '' ? NaN : Number(maxInput.value)) : blockRunFilterSettings().bounds[index]?.max ?? maxBlockRunCount(size, length);
+        return { min, max };
+      });
+      if (!bounds.every((item, index) => Number.isInteger(item.min) && Number.isInteger(item.max)
+        && item.min >= 0 && item.max <= maxBlockRunCount(size, index + 1) && item.min <= item.max)) {
+        return { valid: false, error: 'Informe, para cada tamanho de bloco, quantidades inteiras entre zero e o máximo possível, com mínimo menor ou igual ao máximo.' };
+      }
+      const selectedCount = bounds.reduce((total, item, index) => total + item.min * (index + 1), 0);
+      const requiredRuns = bounds.reduce((total, item) => total + item.min, 0);
+      if (selectedCount > size || requiredRuns > 0 && requiredRuns - 1 > rules.universe - size) {
+        return { valid: false, error: 'As quantidades mínimas dos blocos são incompatíveis com o tamanho do jogo e do volante. Ajuste os limites.' };
+      }
+      return { valid: true, mode, bounds };
+    }
+    if (!draws.length) return { valid: false, error: 'Não há concursos válidos carregados no intervalo para calcular as faixas típicas de blocos consecutivos.' };
+    bounds = blockRunTypicalBounds(draws, size);
+    return { valid: true, mode, bounds };
+  }
+
+  function blockRunFilterMatches(numbers, filter) {
+    if (!filter?.bounds) return true;
+    const totals = blockRunTotals(numbers);
+    return filter.bounds.every((bound, index) => {
+      const count = totals[index + 1] || 0;
+      return count >= bound.min && count <= bound.max;
+    });
+  }
+
+  function appendBlockRunFilterAnnotation(observation, filter) {
+    if (!filter || filter.mode === 'off' || !filter.bounds) return observation;
+    const restrictions = filter.bounds.map((bound, index) => {
+      const length = index + 1;
+      const maximum = maxBlockRunCount(Number(document.querySelector('#gameSetSize')?.value) || rules.drawCount, length);
+      return bound.min > 0 || bound.max < maximum
+        ? `${BLOCK_RUN_FILTER_LABELS[length] || `blocos de ${length}`}: ${bound.min}–${bound.max}` : null;
+    }).filter(Boolean);
+    const label = filter.mode === 'manual' ? 'manual' : 'típica do período (percentis 5–95%)';
+    const details = restrictions.length ? restrictions.join('; ') : 'sem restrições efetivas';
+    return `${observation} Filtro de blocos consecutivos máximos ${label}: ${details}.`;
+  }
+
+  function saveBlockRunFilterFromInputs() {
+    const mode = document.querySelector('#statsBlockRunFilterMode')?.value;
+    const size = Number(document.querySelector('#gameSetSize')?.value) || rules.drawCount;
+    const bounds = Array.from({ length: rules.maxPicks }, (_, index) => {
+      const length = index + 1;
+      const minText = document.querySelector(`#statsBlockRunMin${length}`)?.value;
+      const maxText = document.querySelector(`#statsBlockRunMax${length}`)?.value;
+      return {
+        min: minText !== undefined && minText !== '' && Number.isInteger(Number(minText)) ? Number(minText) : null,
+        max: maxText !== undefined && maxText !== '' && Number.isInteger(Number(maxText)) ? Number(maxText) : null
+      };
+    });
+    blockRunFilterState = { mode: ['typical', 'manual'].includes(mode) ? mode : 'off', bounds };
+    try { localStorage.setItem(BLOCK_RUN_FILTER_STORAGE_KEY, JSON.stringify(blockRunFilterState)); } catch {}
+    refreshBlockRunFilter();
+  }
+
   const LAST_DRAW_BASE_STORAGE_KEY = 'lotolab.stats-last-draw-base.v1';
 
   function savedLastDrawBaseCount() {
@@ -913,6 +1103,8 @@
     if (!borderCenterFilter.valid) { toast(borderCenterFilter.error); return; }
     const verticalFilter = resolveVerticalFilter(draws, size);
     if (!verticalFilter.valid) { toast(verticalFilter.error); return; }
+    const blockRunFilter = resolveBlockRunFilter(draws, size);
+    if (!blockRunFilter.valid) { toast(blockRunFilter.error); return; }
     const used = new Set(data.games.filter(game => Array.isArray(game.dezenas) && game.dezenas.length === size)
       .map(game => game.dezenas.map(Number).sort((a, b) => a - b).join('-')));
     const generated = [];
@@ -924,12 +1116,12 @@
       const dezenas = gameWithLatestDrawBase(size, latestDrawBase, (pickCount, pool) => pool ? randomGameFromPool(pickCount, pool) : randomGame(pickCount));
       const key = dezenas.join('-');
       const total = dezenas.reduce((sum, number) => sum + number, 0);
-      if (used.has(key) || !matchesBalancedProfile(dezenas, profile) || !sumFilterMatches(total, sumFilter) || !parityFilterMatches(dezenas, parityFilter) || !borderCenterFilterMatches(dezenas, borderCenterFilter) || !verticalFilterMatches(dezenas, verticalFilter)) continue;
+      if (used.has(key) || !matchesBalancedProfile(dezenas, profile) || !sumFilterMatches(total, sumFilter) || !parityFilterMatches(dezenas, parityFilter) || !borderCenterFilterMatches(dezenas, borderCenterFilter) || !verticalFilterMatches(dezenas, verticalFilter) || !blockRunFilterMatches(dezenas, blockRunFilter)) continue;
       used.add(key);
       generated.push({
         id: crypto.randomUUID?.() || `${Date.now()}-${generated.length}-${Math.random()}`,
         nome: `${batchName} · ${size} dezenas · jogo ${String(generated.length + 1).padStart(2, '0')}`,
-        observacao: appendLatestDrawBaseAnnotation(appendVerticalFilterAnnotation(appendBorderCenterFilterAnnotation(appendParityFilterAnnotation(appendSumFilterAnnotation(`Preset Equilibrado · concursos #${draws[0].numero}–#${draws.at(-1).numero} (${draws.length} registros) · percentis 5–95% para soma, pares, borda/centro e faixas verticais.`, sumFilter), parityFilter, size), borderCenterFilter, size), verticalFilter), latestDrawBase),
+        observacao: appendBlockRunFilterAnnotation(appendLatestDrawBaseAnnotation(appendVerticalFilterAnnotation(appendBorderCenterFilterAnnotation(appendParityFilterAnnotation(appendSumFilterAnnotation(`Preset Equilibrado · concursos #${draws[0].numero}–#${draws.at(-1).numero} (${draws.length} registros) · percentis 5–95% para soma, pares, borda/centro e faixas verticais.`, sumFilter), parityFilter, size), borderCenterFilter, size), verticalFilter), latestDrawBase), blockRunFilter),
         dezenas,
         updatedAt: new Date().toISOString()
       });
@@ -983,6 +1175,8 @@
     if (!borderCenterFilter.valid) { toast(borderCenterFilter.error); return; }
     const verticalFilter = resolveVerticalFilter(draws, size);
     if (!verticalFilter.valid) { toast(verticalFilter.error); return; }
+    const blockRunFilter = resolveBlockRunFilter(draws, size);
+    if (!blockRunFilter.valid) { toast(blockRunFilter.error); return; }
     const used = new Set(data.games.filter(game => Array.isArray(game.dezenas) && game.dezenas.length === size)
       .map(game => game.dezenas.map(Number).sort((a, b) => a - b).join('-')));
     const generated = [];
@@ -994,12 +1188,12 @@
       const dezenas = gameWithLatestDrawBase(size, latestDrawBase, (pickCount, pool) => pool ? randomGameFromPool(pickCount, pool) : randomGame(pickCount));
       const total = dezenas.reduce((sum, number) => sum + number, 0);
       const key = dezenas.join('-');
-      if (used.has(key) || total < sumBounds.min || total > sumBounds.max || !sumFilterMatches(total, sumFilter) || !parityFilterMatches(dezenas, parityFilter) || !borderCenterFilterMatches(dezenas, borderCenterFilter) || !verticalFilterMatches(dezenas, verticalFilter)) continue;
+      if (used.has(key) || total < sumBounds.min || total > sumBounds.max || !sumFilterMatches(total, sumFilter) || !parityFilterMatches(dezenas, parityFilter) || !borderCenterFilterMatches(dezenas, borderCenterFilter) || !verticalFilterMatches(dezenas, verticalFilter) || !blockRunFilterMatches(dezenas, blockRunFilter)) continue;
       used.add(key);
       generated.push({
         id: crypto.randomUUID?.() || `${Date.now()}-${generated.length}-${Math.random()}`,
         nome: `${batchName} · ${size} dezenas · jogo ${String(generated.length + 1).padStart(2, '0')}`,
-        observacao: appendLatestDrawBaseAnnotation(appendVerticalFilterAnnotation(appendBorderCenterFilterAnnotation(appendParityFilterAnnotation(appendSumFilterAnnotation(`Preset Soma típica · soma ${sumBounds.min}–${sumBounds.max} · concursos #${draws[0].numero}–#${draws.at(-1).numero} (${draws.length} registros) · percentis 5–95%.`, sumFilter), parityFilter, size), borderCenterFilter, size), verticalFilter), latestDrawBase),
+        observacao: appendBlockRunFilterAnnotation(appendLatestDrawBaseAnnotation(appendVerticalFilterAnnotation(appendBorderCenterFilterAnnotation(appendParityFilterAnnotation(appendSumFilterAnnotation(`Preset Soma típica · soma ${sumBounds.min}–${sumBounds.max} · concursos #${draws[0].numero}–#${draws.at(-1).numero} (${draws.length} registros) · percentis 5–95%.`, sumFilter), parityFilter, size), borderCenterFilter, size), verticalFilter), latestDrawBase), blockRunFilter),
         dezenas,
         updatedAt: new Date().toISOString()
       });
@@ -1124,6 +1318,8 @@
     if (!borderCenterFilter.valid) { toast(borderCenterFilter.error); return; }
     const verticalFilter = resolveVerticalFilter(draws, size);
     if (!verticalFilter.valid) { toast(verticalFilter.error); return; }
+    const blockRunFilter = resolveBlockRunFilter(draws, size);
+    if (!blockRunFilter.valid) { toast(blockRunFilter.error); return; }
     const used = new Set(data.games.filter(game => Array.isArray(game.dezenas) && game.dezenas.length === size)
       .map(game => game.dezenas.map(Number).sort((a, b) => a - b).join('-')));
     const generated = [];
@@ -1135,13 +1331,13 @@
       const dezenas = gameWithLatestDrawBase(size, latestDrawBase, (pickCount, pool) => weightedGame(pickCount, delayByNumber, pool));
       const key = dezenas.join('-');
       const total = dezenas.reduce((sum, number) => sum + number, 0);
-      if (used.has(key) || !sumFilterMatches(total, sumFilter) || !parityFilterMatches(dezenas, parityFilter) || !borderCenterFilterMatches(dezenas, borderCenterFilter) || !verticalFilterMatches(dezenas, verticalFilter)) continue;
+      if (used.has(key) || !sumFilterMatches(total, sumFilter) || !parityFilterMatches(dezenas, parityFilter) || !borderCenterFilterMatches(dezenas, borderCenterFilter) || !verticalFilterMatches(dezenas, verticalFilter) || !blockRunFilterMatches(dezenas, blockRunFilter)) continue;
       used.add(key);
       const averageDelay = dezenas.reduce((total, number) => total + delayByNumber[number], 0) / size;
       generated.push({
         id: crypto.randomUUID?.() || `${Date.now()}-${generated.length}-${Math.random()}`,
         nome: `${batchName} · ${size} dezenas · jogo ${String(generated.length + 1).padStart(2, '0')}`,
-        observacao: appendLatestDrawBaseAnnotation(appendVerticalFilterAnnotation(appendBorderCenterFilterAnnotation(appendParityFilterAnnotation(appendSumFilterAnnotation(`Preset Atrasadas · atraso médio das dezenas: ${averageDelay.toFixed(1)} concursos · peso 1 + atraso · concursos #${draws[0].numero}–#${draws.at(-1).numero} (${draws.length} registros). Atrasos não preveem resultados nem aumentam a probabilidade de acerto.`, sumFilter), parityFilter, size), borderCenterFilter, size), verticalFilter), latestDrawBase),
+        observacao: appendBlockRunFilterAnnotation(appendLatestDrawBaseAnnotation(appendVerticalFilterAnnotation(appendBorderCenterFilterAnnotation(appendParityFilterAnnotation(appendSumFilterAnnotation(`Preset Atrasadas · atraso médio das dezenas: ${averageDelay.toFixed(1)} concursos · peso 1 + atraso · concursos #${draws[0].numero}–#${draws.at(-1).numero} (${draws.length} registros). Atrasos não preveem resultados nem aumentam a probabilidade de acerto.`, sumFilter), parityFilter, size), borderCenterFilter, size), verticalFilter), latestDrawBase), blockRunFilter),
         dezenas,
         updatedAt: new Date().toISOString()
       });
@@ -1191,6 +1387,8 @@
     if (!borderCenterFilter.valid) { toast(borderCenterFilter.error); return; }
     const verticalFilter = resolveVerticalFilter(draws, size);
     if (!verticalFilter.valid) { toast(verticalFilter.error); return; }
+    const blockRunFilter = resolveBlockRunFilter(draws, size);
+    if (!blockRunFilter.valid) { toast(blockRunFilter.error); return; }
     const used = new Set(data.games.filter(game => Array.isArray(game.dezenas) && game.dezenas.length === size)
       .map(game => game.dezenas.map(Number).sort((a, b) => a - b).join('-')));
     const generated = [];
@@ -1203,14 +1401,14 @@
       const key = dezenas.join('-');
       const total = dezenas.reduce((sum, number) => sum + number, 0);
       if (used.has(key) || !sumFilterMatches(total, sumFilter) || !parityFilterMatches(dezenas, parityFilter)
-        || !borderCenterFilterMatches(dezenas, borderCenterFilter) || !verticalFilterMatches(dezenas, verticalFilter)) continue;
+        || !borderCenterFilterMatches(dezenas, borderCenterFilter) || !verticalFilterMatches(dezenas, verticalFilter) || !blockRunFilterMatches(dezenas, blockRunFilter)) continue;
       used.add(key);
       const averageFrequency = dezenas.reduce((total, number) => total + profile.frequencyCount[number] / draws.length, 0) / size * 100;
       const averageDelay = dezenas.reduce((total, number) => total + profile.delayByNumber[number], 0) / size;
       generated.push({
         id: crypto.randomUUID?.() || `${Date.now()}-${generated.length}-${Math.random()}`,
         nome: `${batchName} · ${size} dezenas · jogo ${String(generated.length + 1).padStart(2, '0')}`,
-        observacao: appendLatestDrawBaseAnnotation(appendVerticalFilterAnnotation(appendBorderCenterFilterAnnotation(appendParityFilterAnnotation(appendSumFilterAnnotation(`Preset Frequência + atraso · frequência média: ${averageFrequency.toFixed(1)}% dos concursos · atraso médio: ${averageDelay.toFixed(1)} concursos · peso = 1 + (frequência normalizada + atraso normalizado) / 2 · concursos #${draws[0].numero}–#${draws.at(-1).numero} (${draws.length} registros). Isso descreve o histórico e não prevê resultados nem aumenta a probabilidade de acerto.`, sumFilter), parityFilter, size), borderCenterFilter, size), verticalFilter), latestDrawBase),
+        observacao: appendBlockRunFilterAnnotation(appendLatestDrawBaseAnnotation(appendVerticalFilterAnnotation(appendBorderCenterFilterAnnotation(appendParityFilterAnnotation(appendSumFilterAnnotation(`Preset Frequência + atraso · frequência média: ${averageFrequency.toFixed(1)}% dos concursos · atraso médio: ${averageDelay.toFixed(1)} concursos · peso = 1 + (frequência normalizada + atraso normalizado) / 2 · concursos #${draws[0].numero}–#${draws.at(-1).numero} (${draws.length} registros). Isso descreve o histórico e não prevê resultados nem aumenta a probabilidade de acerto.`, sumFilter), parityFilter, size), borderCenterFilter, size), verticalFilter), latestDrawBase), blockRunFilter),
         dezenas,
         updatedAt: new Date().toISOString()
       });
@@ -1255,6 +1453,8 @@
     if (!borderCenterFilter.valid) { toast(borderCenterFilter.error); return; }
     const verticalFilter = resolveVerticalFilter(draws, size);
     if (!verticalFilter.valid) { toast(verticalFilter.error); return; }
+    const blockRunFilter = resolveBlockRunFilter(draws, size);
+    if (!blockRunFilter.valid) { toast(blockRunFilter.error); return; }
     const used = new Set(data.games.filter(game => Array.isArray(game.dezenas) && game.dezenas.length === size)
       .map(game => game.dezenas.map(Number).sort((a, b) => a - b).join('-')));
     const generated = [];
@@ -1266,12 +1466,12 @@
       const dezenas = gameWithLatestDrawBase(size, latestDrawBase, (pickCount, pool) => pool ? randomGameFromPool(pickCount, pool) : randomGame(pickCount));
       const total = dezenas.reduce((sum, number) => sum + number, 0);
       const key = dezenas.join('-');
-      if (used.has(key) || !sumFilterMatches(total, sumFilter) || !parityFilterMatches(dezenas, parityFilter) || !borderCenterFilterMatches(dezenas, borderCenterFilter) || !verticalFilterMatches(dezenas, verticalFilter)) continue;
+      if (used.has(key) || !sumFilterMatches(total, sumFilter) || !parityFilterMatches(dezenas, parityFilter) || !borderCenterFilterMatches(dezenas, borderCenterFilter) || !verticalFilterMatches(dezenas, verticalFilter) || !blockRunFilterMatches(dezenas, blockRunFilter)) continue;
       used.add(key);
       generated.push({
         id: crypto.randomUUID?.() || `${Date.now()}-${generated.length}-${Math.random()}`,
         nome: `${batchName} · ${size} dezenas · jogo ${String(generated.length + 1).padStart(2, '0')}`,
-        observacao: appendLatestDrawBaseAnnotation(appendVerticalFilterAnnotation(appendBorderCenterFilterAnnotation(appendParityFilterAnnotation(appendSumFilterAnnotation(`Preset Aleatório · concursos #${draws[0]?.numero ?? '—'}–#${draws.at(-1)?.numero ?? '—'}${draws.length ? ` (${draws.length} registros)` : ''}.`, sumFilter), parityFilter, size), borderCenterFilter, size), verticalFilter), latestDrawBase),
+        observacao: appendBlockRunFilterAnnotation(appendLatestDrawBaseAnnotation(appendVerticalFilterAnnotation(appendBorderCenterFilterAnnotation(appendParityFilterAnnotation(appendSumFilterAnnotation(`Preset Aleatório · concursos #${draws[0]?.numero ?? '—'}–#${draws.at(-1)?.numero ?? '—'}${draws.length ? ` (${draws.length} registros)` : ''}.`, sumFilter), parityFilter, size), borderCenterFilter, size), verticalFilter), latestDrawBase), blockRunFilter),
         dezenas,
         updatedAt: new Date().toISOString()
       });
@@ -1301,9 +1501,10 @@
     const parityMode = parityFilterSettings().mode;
     const borderCenterMode = borderCenterFilterSettings().mode;
     const verticalMode = verticalFilterSettings().mode;
+    const blockRunMode = blockRunFilterSettings().mode;
     const latestDrawBaseCount = Number(document.querySelector('#statsLastDrawBaseCount')?.value) || 0;
     if (!button) return;
-    if (preset === 'random' && filterMode === 'off' && parityMode === 'off' && borderCenterMode === 'off' && verticalMode === 'off' && latestDrawBaseCount === 0) return;
+    if (preset === 'random' && filterMode === 'off' && parityMode === 'off' && borderCenterMode === 'off' && verticalMode === 'off' && blockRunMode === 'off' && latestDrawBaseCount === 0) return;
     if (!['random', 'balanced', 'typical-sum', 'overdue', 'frequency-delay'].includes(preset)) return;
     event.preventDefault();
     event.stopImmediatePropagation();
@@ -1352,6 +1553,7 @@
     if (['statsParityFilterMode', 'statsParityMin', 'statsParityMax'].includes(event.target.id)) saveParityFilterFromInputs();
     if (['statsBorderCenterFilterMode', 'statsBorderCenterMin', 'statsBorderCenterMax'].includes(event.target.id)) saveBorderCenterFilterFromInputs();
     if (event.target.id === 'statsVerticalFilterMode' || /^statsVertical(?:Min|Max)[1-5]$/.test(event.target.id)) saveVerticalFilterFromInputs();
+    if (event.target.id === 'statsBlockRunFilterMode' || /^statsBlockRun(?:Min|Max)\d+$/.test(event.target.id)) saveBlockRunFilterFromInputs();
     if (event.target.id === 'statsLastDrawBaseCount') {
       const value = event.target.value === '' ? 0 : Number(event.target.value);
       if (!Number.isInteger(value) || value < 0 || value > rules.drawCount) {
@@ -1362,7 +1564,7 @@
       }
       refreshLatestDrawBase();
     }
-    if (event.target.id === 'gameSetSize') { refreshSumFilter(); refreshParityFilter(); refreshBorderCenterFilter(); refreshVerticalFilter(); refreshLatestDrawBase(); }
+    if (event.target.id === 'gameSetSize') { refreshSumFilter(); refreshParityFilter(); refreshBorderCenterFilter(); refreshVerticalFilter(); refreshBlockRunFilter(); refreshLatestDrawBase(); }
   });
   document.addEventListener('click', interceptStatisticalGeneration, true);
 
