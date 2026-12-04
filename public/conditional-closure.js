@@ -339,7 +339,7 @@
     const generated = optimization.selected.map((candidate, index) => ({
       id: crypto.randomUUID?.() || `${Date.now()}-${index}-${Math.random()}`,
       nome: `Fechamento otimizado · ${stamp} · jogo ${String(index + 1).padStart(2, '0')}`,
-      observacao,
+      observacao: observation,
       dezenas: candidate.dezenas,
       updatedAt: new Date().toISOString()
     }));
