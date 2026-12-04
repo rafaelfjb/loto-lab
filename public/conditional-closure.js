@@ -106,7 +106,8 @@
     const groupLabel = `${group.length} dezenas no grupo-base`;
     const fixedLabel = fixed.length ? `${fixed.length} fixa${fixed.length === 1 ? '' : 's'}` : 'sem fixas';
     const condition = `Piso condicional: ${minimum} acertos por jogo, se as 15 dezenas sorteadas estiverem no grupo-base e todas as fixas forem sorteadas.`;
-    summary.textContent = `${groupLabel} · ${fixedLabel} · ${quantity} jogo${quantity === 1 ? '' : 's'} · ${availableLines.toLocaleString('pt-BR')} combinações distintas possíveis. ${condition} A quantidade de jogos não altera esse piso.`;
+    const coverageMode = availableLines <= 512 ? 'cálculo exato da cobertura' : 'estimativa de cobertura por amostragem';
+    summary.textContent = `${groupLabel} · ${fixedLabel} · ${quantity} jogo${quantity === 1 ? '' : 's'} · ${availableLines.toLocaleString('pt-BR')} combinações distintas possíveis. ${condition} Otimização equilibrada: 13+, 14+ e 15+ com pesos iguais; ${coverageMode}.`;
   }
 
   function ensureCard() {
@@ -124,7 +125,7 @@
         <span>Grupo-base + fixas</span>
       </div>
       <p class="muted" style="font-size:10px;margin:0">
-        Monte jogos de 15 dezenas usando somente o grupo-base. As dezenas fixas entram em todos os jogos; as demais são selecionadas do restante do grupo.
+        Monte jogos distintos de 15 dezenas com cobertura otimizada. O algoritmo dá o mesmo peso aos cenários de 13+, 14+ e 15 pontos, mantendo a garantia condicional.
       </p>
       <div class="game-set-controls" style="grid-template-columns:1fr;margin-top:10px">
         <label class="filter-label" style="max-width:none">Dezenas do grupo-base (15–25)
@@ -142,7 +143,7 @@
       </div>
       <p class="game-set-note">Separe as dezenas por espaço, vírgula ou ponto e vírgula. Exemplo: grupo com 18 dezenas e 5 fixas produz jogos de 15 dezenas dentro do grupo.</p>
       <p id="conditionalClosureSummary" class="game-set-note" aria-live="polite"></p>
-      <button type="button" class="btn primary" style="margin-top:9px" data-action="generate-conditional-closure">Gerar fechamento e salvar</button>
+      <button type="button" class="btn primary" style="margin-top:9px" data-action="generate-conditional-closure">Gerar fechamento otimizado e salvar</button>
       <p class="game-set-note">A condição da garantia é explícita: todas as dezenas sorteadas precisam estar no grupo-base, e todas as fixas precisam sair. Cada jogo é salvo individualmente em “Jogos salvos neste dispositivo”.</p>`;
     randomCard.insertAdjacentElement('beforebegin', card);
     updateSummary();
@@ -157,13 +158,123 @@
     return pool.slice(0, count).sort((a, b) => a - b);
   }
 
+  function enumerateCombinations(source, count, limit = Infinity) {
+    const results = [];
+    const current = [];
+    function visit(start) {
+      if (current.length === count) {
+        results.push([...current]);
+        return results.length >= limit;
+      }
+      const stillNeeded = count - current.length;
+      for (let index = start; index <= source.length - stillNeeded; index++) {
+        current.push(source[index]);
+        if (visit(index + 1)) return true;
+        current.pop();
+      }
+      return false;
+    }
+    if (count === 0) return [[]];
+    visit(0);
+    return results;
+  }
+
+  function randomUniqueCombinations(source, count, target, excludedKeys = new Set()) {
+    const results = [];
+    const keys = new Set();
+    const maxAttempts = Math.max(5000, target * 100);
+    let attempts = 0;
+    while (results.length < target && attempts < maxAttempts) {
+      attempts++;
+      const combination = randomSubset(source, count);
+      const key = combination.join('-');
+      if (keys.has(key) || excludedKeys.has(key)) continue;
+      keys.add(key);
+      results.push(combination);
+    }
+    return results;
+  }
+
+  function overlapCount(left, right) {
+    let count = 0;
+    let first = 0;
+    let second = 0;
+    while (first < left.length && second < right.length) {
+      if (left[first] === right[second]) { count++; first++; second++; }
+      else if (left[first] < right[second]) first++;
+      else second++;
+    }
+    return count;
+  }
+
+  function optimizeBalancedCoverage(candidates, scenarios, gameCount, baseHits) {
+    const scenarioCount = scenarios.length;
+    const overlaps = new Uint8Array(candidates.length * scenarioCount);
+    for (let candidateIndex = 0; candidateIndex < candidates.length; candidateIndex++) {
+      const omittedByTicket = candidates[candidateIndex].omitted;
+      const row = candidateIndex * scenarioCount;
+      for (let scenarioIndex = 0; scenarioIndex < scenarioCount; scenarioIndex++) {
+        overlaps[row + scenarioIndex] = overlapCount(omittedByTicket, scenarios[scenarioIndex]);
+      }
+    }
+
+    const bestOverlap = new Uint8Array(scenarioCount);
+    const selectedIndexes = [];
+    const selectedSet = new Set();
+    const thresholds = [13, 14, 15].map(score => Math.max(0, score - baseHits));
+    while (selectedIndexes.length < gameCount) {
+      let winner = -1;
+      let winnerGain = -1;
+      let tied = [];
+      for (let candidateIndex = 0; candidateIndex < candidates.length; candidateIndex++) {
+        if (selectedSet.has(candidateIndex)) continue;
+        const row = candidateIndex * scenarioCount;
+        let gain = 0;
+        for (let scenarioIndex = 0; scenarioIndex < scenarioCount; scenarioIndex++) {
+          const previous = bestOverlap[scenarioIndex];
+          const next = overlaps[row + scenarioIndex];
+          if (next <= previous) continue;
+          for (const threshold of thresholds) {
+            if (previous < threshold && next >= threshold) gain++;
+          }
+        }
+        if (gain > winnerGain) { winner = candidateIndex; winnerGain = gain; tied = [candidateIndex]; }
+        else if (gain === winnerGain) tied.push(candidateIndex);
+      }
+      if (winner < 0) break;
+      if (tied.length > 1) winner = tied[Math.floor(Math.random() * tied.length)];
+      selectedSet.add(winner);
+      selectedIndexes.push(winner);
+      const row = winner * scenarioCount;
+      for (let scenarioIndex = 0; scenarioIndex < scenarioCount; scenarioIndex++) {
+        if (overlaps[row + scenarioIndex] > bestOverlap[scenarioIndex]) {
+          bestOverlap[scenarioIndex] = overlaps[row + scenarioIndex];
+        }
+      }
+    }
+
+    const coverage = [13, 14, 15].map(score => {
+      const requiredOverlap = Math.max(0, score - baseHits);
+      let count = 0;
+      for (let index = 0; index < scenarioCount; index++) {
+        if (bestOverlap[index] >= requiredOverlap) count++;
+      }
+      return { score, count, percent: scenarioCount ? count / scenarioCount * 100 : 0 };
+    });
+    return { selected: selectedIndexes.map(index => candidates[index]), coverage, scenarioCount };
+  }
+
+  function formatCoverage(coverage) {
+    return coverage.map(item => `${item.score}+ ${item.percent.toLocaleString('pt-BR', { minimumFractionDigits: 1, maximumFractionDigits: 1 })}% (${item.count.toLocaleString('pt-BR')})`).join(' · ');
+  }
+
   function generateConditionalClosure() {
     const parsed = parseCurrentInputs();
     if (!parsed.valid) { toast(parsed.error); return; }
     const { group, fixed, quantity } = parsed;
     const variablePool = group.filter(number => !fixed.includes(number));
-    const variablePicks = TICKET_SIZE - fixed.length;
-    const possibleLines = choose(variablePool.length, variablePicks);
+    const omittedCount = group.length - TICKET_SIZE;
+    const possibleLines = choose(variablePool.length, omittedCount);
     if (!possibleLines) {
       toast('Não há combinações válidas para essa configuração de grupo e fixas.');
       return;
@@ -183,32 +294,55 @@
       return;
     }
 
-    const generated = [];
+    const exact = possibleLines <= 512;
+    const candidateTarget = Math.min(remaining, exact ? possibleLines : Math.max(512, quantity * 8));
+    const usedOmissionKeys = new Set();
+    for (const key of usedEligible) {
+      const lineSet = new Set(key.split('-').map(Number));
+      usedOmissionKeys.add(variablePool.filter(number => !lineSet.has(number)).join('-'));
+    }
+    let omissions = exact
+      ? enumerateCombinations(variablePool, omittedCount)
+      : randomUniqueCombinations(variablePool, omittedCount, candidateTarget, usedOmissionKeys);
+    if (exact) omissions = omissions.filter(item => !usedOmissionKeys.has(item.join('-')));
+    if (omissions.length < quantity) {
+      toast('Não foi possível montar candidatos suficientes sem repetir jogos já salvos. Nenhum jogo foi salvo.');
+      return;
+    }
+
+    const candidates = omissions.map(omitted => ({
+      omitted,
+      dezenas: [...fixed, ...variablePool.filter(number => !omitted.includes(number))].sort((a, b) => a - b)
+    }));
+    const scenarioTarget = exact ? possibleLines : Math.min(possibleLines, 2048);
+    const scenarios = exact
+      ? enumerateCombinations(variablePool, omittedCount)
+      : randomUniqueCombinations(variablePool, omittedCount, scenarioTarget);
+    if (!scenarios.length) {
+      toast('Não foi possível avaliar os cenários condicionais. Nenhum jogo foi salvo.');
+      return;
+    }
+
+    const optimization = optimizeBalancedCoverage(candidates, scenarios, quantity, 30 - group.length);
+    if (optimization.selected.length !== quantity) {
+      toast('Não foi possível completar o fechamento otimizado. Nenhum jogo foi salvo.');
+      return;
+    }
+
     const stamp = new Date().toLocaleString('pt-BR');
     const groupText = group.map(number => String(number).padStart(2, '0')).join(' ');
     const fixedText = fixed.length ? fixed.map(number => String(number).padStart(2, '0')).join(' ') : 'nenhuma';
     const minimum = conditionalMinimum(group.length, fixed.length);
-    const observation = `Fechamento condicional · grupo-base (${group.length}): ${groupText} · fixas: ${fixedText} · garantia mínima condicional: ${minimum} acertos se as 15 sorteadas estiverem no grupo e todas as fixas forem sorteadas.`;
-    let attempts = 0;
-    const maxAttempts = Math.max(2000, Math.min(500000, quantity * Math.max(100, Math.min(5000, remaining))));
-    while (generated.length < quantity && attempts < maxAttempts) {
-      attempts++;
-      const dezenas = [...fixed, ...randomSubset(variablePool, variablePicks)].sort((a, b) => a - b);
-      const key = dezenas.join('-');
-      if (used.has(key)) continue;
-      used.add(key);
-      generated.push({
-        id: crypto.randomUUID?.() || `${Date.now()}-${generated.length}-${Math.random()}`,
-        nome: `Fechamento condicional · ${stamp} · jogo ${String(generated.length + 1).padStart(2, '0')}`,
-        observacao: observation,
-        dezenas,
-        updatedAt: new Date().toISOString()
-      });
-    }
-    if (generated.length !== quantity) {
-      toast('Não foi possível completar o fechamento sem repetir jogos. Nenhum jogo foi salvo.');
-      return;
-    }
+    const coverageLabel = exact ? 'cobertura exata' : `estimativa em amostra de ${optimization.scenarioCount.toLocaleString('pt-BR')} cenários`;
+    const coverageText = formatCoverage(optimization.coverage);
+    const observation = `Fechamento condicional otimizado · grupo-base (${group.length}): ${groupText} · fixas: ${fixedText} · garantia mínima condicional: ${minimum} acertos se as 15 sorteadas estiverem no grupo e todas as fixas forem sorteadas. Otimização equilibrada, pesos iguais para 13+, 14+ e 15+ · ${coverageLabel}: ${coverageText}.`;
+    const generated = optimization.selected.map((candidate, index) => ({
+      id: crypto.randomUUID?.() || `${Date.now()}-${index}-${Math.random()}`,
+      nome: `Fechamento otimizado · ${stamp} · jogo ${String(index + 1).padStart(2, '0')}`,
+      observacao,
+      dezenas: candidate.dezenas,
+      updatedAt: new Date().toISOString()
+    }));
 
     const previous = data.games;
     data.games = [...data.games, ...generated];
@@ -219,7 +353,7 @@
       return;
     }
     render();
-    toast(`${generated.length} jogos do fechamento condicional foram gerados e salvos individualmente.`);
+    toast(`${generated.length} jogos otimizados e salvos. ${coverageLabel}: ${coverageText}.`);
   }
 
   document.addEventListener('input', event => {
