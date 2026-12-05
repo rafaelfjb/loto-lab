@@ -74,6 +74,16 @@
             <option value="100">Últimos 100 concursos</option>
           </select>
         </label>
+        <label class="filter-label">Ordenar por
+          <select id="numberTemperatureSort" class="field" aria-label="Ordenar dezenas por">
+            <option value="number-asc" selected>Dezena crescente (01–25)</option>
+            <option value="index-desc">Índice térmico: maior primeiro</option>
+            <option value="index-asc">Índice térmico: menor primeiro</option>
+            <option value="history-desc">Frequência histórica: maior primeiro</option>
+            <option value="recent-desc">Frequência recente: maior primeiro</option>
+            <option value="gap-desc">Maior atraso primeiro</option>
+          </select>
+        </label>
         <span id="numberTemperatureRange" class="game-set-note" aria-live="polite"></span>
       </div>
       <div id="numberTemperatureSummary" class="temperature-summary" aria-live="polite"></div>
@@ -142,6 +152,19 @@
     });
   }
 
+  function sortTemperature(items, sortMode) {
+    const comparators = {
+      'number-asc': (left, right) => left.number - right.number,
+      'index-desc': (left, right) => right.index - left.index,
+      'index-asc': (left, right) => left.index - right.index,
+      'history-desc': (left, right) => right.totalHits - left.totalHits,
+      'recent-desc': (left, right) => right.recentHits - left.recentHits,
+      'gap-desc': (left, right) => right.gap - left.gap
+    };
+    const compare = comparators[sortMode] || comparators['number-asc'];
+    return [...items].sort((left, right) => compare(left, right) || left.number - right.number);
+  }
+
   function renderCard() {
     const card = document.querySelector(`#${CARD_ID}`);
     if (!card) return;
@@ -162,7 +185,8 @@
     const recentFirst = draws[draws.length - recentSize];
     if (range) range.textContent = `Histórico completo: #${draws[0].numero}–#${draws.at(-1).numero} · janela recente: #${recentFirst.numero}–#${draws.at(-1).numero}.`;
 
-    const items = computeTemperature(draws, windowSize);
+    const sortMode = card.querySelector('#numberTemperatureSort')?.value || 'number-asc';
+    const items = sortTemperature(computeTemperature(draws, windowSize), sortMode);
     const hot = items.filter(item => item.status === 'hot').length;
     const cold = items.filter(item => item.status === 'cold').length;
     const neutral = items.length - hot - cold;
@@ -184,7 +208,7 @@
   }
 
   document.addEventListener('change', event => {
-    if (event.target?.id === 'numberTemperatureWindow') renderCard();
+    if (['numberTemperatureWindow', 'numberTemperatureSort'].includes(event.target?.id)) renderCard();
   });
 
   const statsRoot = document.querySelector('#stats');
